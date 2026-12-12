@@ -68,7 +68,9 @@ function buildServer() {
 
     try {
       const result = await handler(args);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      // appraise_x402_evidence reports failures as {error_code, message}; flag them per MCP (other tools unchanged).
+      const isError = name === 'appraise_x402_evidence' && typeof result?.error_code === 'string';
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], ...(isError ? { isError: true } : {}) };
     } catch (e) {
       return {
         content: [{
@@ -114,6 +116,14 @@ app.all(MCP_PATH, async (req, res) => {
     console.error('MCP_ERROR', e?.message || e);
     if (!res.headersSent) res.status(500).json({ error: 'MCP server error' });
   }
+});
+
+// Body-parser failures (e.g. > 1 MB -> 413, malformed JSON -> 400): reply without Express's default stack-trace page,
+// which exposes server filesystem paths when NODE_ENV != production. The 1 MB limit itself is unchanged.
+app.use((err, _req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 500 ? err.status : 500;
+  res.status(status).json({ error: status === 413 ? 'request body too large' : status < 500 ? 'bad request' : 'server error' });
 });
 
 app.listen(PORT, HOST, () => {

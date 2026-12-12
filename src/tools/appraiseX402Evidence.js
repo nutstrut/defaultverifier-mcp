@@ -12,6 +12,13 @@
  *     unreadable -> structured error; there is no bundled default.
  *   - Appraise only. The library's `accept` is never called and no acceptance field is produced.
  *
+ * Large evidence (D58): the server's shared 1 MB HTTP body limit is NOT raised. Instead `evidence_refs` lets the presenter
+ * select, by SHA-256 digest only, a JSON file the OPERATOR placed in DV_X402_EVIDENCE_DIR (see ../lib/evidenceRefs.js). A
+ * reference proves byte identity, not provenance; referenced evidence is still presenter-origin; trust is never referenceable.
+ *
+ * Errors are returned as {tool, error_code, message} (no paths, no tracebacks); src/index.js flags them `isError: true`.
+ * At most LIMITS.maxConcurrent calls run at once; excess calls get error_code BUSY immediately (no unbounded queue).
+ *
  * Execution: `<DV_APPRAISAL_PYTHON|python3> -I src/lib/appraise_x402_driver.py <DV_APPRAISAL_PYTHONPATH>` with an
  * explicit argv (no shell), a minimal environment, inputs on stdin as JSON (base64 bytes), a timeout with SIGKILL, and
  * bounded stdout/stderr capture. stderr is never returned. The library's RFC 8785 result bytes are returned verbatim.
@@ -22,6 +29,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { REF_LIMITS, RefError, resolveEvidenceDir, resolveRef } from '../lib/evidenceRefs.js';
 
 const _here = dirname(fileURLToPath(import.meta.url));
 const DRIVER = join(_here, '..', 'lib', 'appraise_x402_driver.py');
@@ -29,6 +37,10 @@ const DRIVER = join(_here, '..', 'lib', 'appraise_x402_driver.py');
 export const TOOL_NAME = 'appraise_x402_evidence';
 export const BANNER = 'Computed appraisal report — not a credential, not an acceptance decision, not proof of payment, '
   + 'settlement finality or delivery. Trust: operator-configured tool_default.';
+
+export const REFS_NOTE = 'evidence_refs: each digest proves only that the appraised bytes are exactly the bytes with that '
+  + 'SHA-256 (byte identity). It does not prove who produced them or where they came from (provenance). The operator stored '
+  + 'the file; the presenter selected it; it was appraised as presenter-origin input.';
 
 export const LIMITS = Object.freeze({
   maxItemBytes: 4 * 1024 * 1024,
@@ -40,6 +52,7 @@ export const LIMITS = Object.freeze({
   timeoutMs: 60_000,
   maxStdoutBytes: 8 * 1024 * 1024,
   maxStderrBytes: 64 * 1024,
+  maxConcurrent: 2,
 });
 
 const ID_RE = /^[a-z][a-z0-9_-]*$/;
@@ -56,6 +69,7 @@ const SUPPLIED_ARGS = [
   ['chain_receipts', 'chain_receipt'],
   ['inclusion_evidence', 'inclusion_evidence'],
 ];
+const REF_KINDS = ['payment_requirements', 'chain_receipt', 'inclusion_evidence'];
 const FORBIDDEN_KEYS = new Set(['accept', 'accepted', 'acceptance', 'valid', 'pass']);
 
 const itemSchema = (idKey) => ({
@@ -101,6 +115,22 @@ export const TOOL_DEFINITION = {
       inclusion_evidence: {
         type: 'array', maxItems: LIMITS.maxSuppliedPerKind, items: itemSchema('id'),
         description: 'Presenter-supplied inclusion evidence (ds.evm-inclusion-evidence/1-draft; presenter-origin).',
+      },
+      evidence_refs: {
+        type: 'array', maxItems: REF_LIMITS.maxRefs,
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', pattern: '^[a-z][a-z0-9_-]*$', maxLength: LIMITS.maxIdLength },
+            kind: { type: 'string', enum: REF_KINDS },
+            sha256: { type: 'string', pattern: '^[0-9a-f]{64}$', description: 'Lowercase hex SHA-256 of the (decompressed) JSON bytes.' },
+          },
+          required: ['id', 'kind', 'sha256'],
+          additionalProperties: false,
+        },
+        description: 'Large presenter-origin inputs selected BY DIGEST ONLY from the operator-configured evidence directory '
+          + '(for bundles that exceed the 1 MB request limit). The digest proves byte identity, not provenance: the operator '
+          + 'stored the file, the presenter selected it. No paths or URLs are accepted; trust can never be referenced.',
       },
     },
     required: ['artifacts'],
@@ -163,9 +193,9 @@ function decodeItem(item, idKey, where, budget) {
   return { id, b64: bytes.toString('base64') };
 }
 
-function buildRequest(args) {
+async function buildRequest(args, env) {
   if (!isPlainObject(args)) throw new ToolError('SCHEMA_VIOLATION', 'arguments must be an object');
-  const allowed = new Set(['artifacts', ...SUPPLIED_ARGS.map(([k]) => k)]);
+  const allowed = new Set(['artifacts', 'evidence_refs', ...SUPPLIED_ARGS.map(([k]) => k)]);
   for (const k of Object.keys(args)) {
     if (!allowed.has(k)) {
       throw new ToolError('SCHEMA_VIOLATION', `property not allowed: ${k.slice(0, 64)} (trust is operator-configured, never an argument)`);
@@ -195,7 +225,49 @@ function buildRequest(args) {
       supplied.push({ id, kind, b64 });
     });
   }
-  return { artifacts, supplied };
+  const refs = await resolveRefs(args.evidence_refs, env, budget, supplied);
+  return { artifacts, supplied, refs };
+}
+
+/** Validate every reference item first (no filesystem access), then resolve them inside the operator directory. */
+async function resolveRefs(list, env, budget, supplied) {
+  if (list === undefined) return [];
+  if (!Array.isArray(list)) throw new ToolError('SCHEMA_VIOLATION', 'evidence_refs must be an array');
+  if (list.length > REF_LIMITS.maxRefs) throw new ToolError('INPUT_COUNT', `at most ${REF_LIMITS.maxRefs} evidence_refs are allowed`);
+  list.forEach((r, i) => {
+    const where = `evidence_refs[${i}]`;
+    if (!isPlainObject(r)) throw new ToolError('SCHEMA_VIOLATION', `${where}: each item must be an object`);
+    for (const k of Object.keys(r)) {
+      if (k !== 'id' && k !== 'kind' && k !== 'sha256') throw new ToolError('SCHEMA_VIOLATION', `${where}: property not allowed: ${k.slice(0, 64)}`);
+    }
+    if (typeof r.id !== 'string' || r.id.length > LIMITS.maxIdLength || !ID_RE.test(r.id)) {
+      throw new ToolError('INPUT_ID_INVALID', `${where}: id must match [a-z][a-z0-9_-]* (max ${LIMITS.maxIdLength} chars)`);
+    }
+    if (r.id === TRUST_ID) throw new ToolError('INPUT_ID_RESERVED', `${where}: id is reserved`);
+    if (!REF_KINDS.includes(r.kind)) throw new ToolError('SCHEMA_VIOLATION', `${where}: kind must be one of ${REF_KINDS.join(', ')}`);
+    if (typeof r.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(r.sha256)) {
+      throw new ToolError('REF_INVALID', `${where}: sha256 must be exactly 64 lowercase hex characters; paths are not accepted`);
+    }
+  });
+  if (list.length === 0) return [];
+  let dir;
+  try { dir = await resolveEvidenceDir(env); } catch (e) {
+    if (e instanceof RefError) throw new ToolError(e.code, e.message);
+    throw e;
+  }
+  const echo = [];
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    let got;
+    try { got = await resolveRef(dir, r.sha256, budget, LIMITS.maxTotalBytes); } catch (e) {
+      if (e instanceof RefError) throw new ToolError(e.code, `evidence_refs[${i}]: ${e.message}`);
+      throw e;
+    }
+    supplied.push({ id: r.id, kind: r.kind, b64: got.bytes.toString('base64') });
+    echo.push({ id: r.id, kind: r.kind, sha256: r.sha256, bytes: got.bytes.length, stored_encoding: got.encoding,
+      origin: 'presenter', custody: 'operator_stored_presenter_selected' });
+  }
+  return echo;
 }
 
 function loadOperatorTrust(env) {
@@ -267,14 +339,33 @@ function runDriver(python, libPath, payload, timeoutMs) {
  *   opts.env       environment to read configuration from (default process.env)
  *   opts.timeoutMs subprocess timeout override
  */
+let inFlight = 0;
+
 export async function handleAppraiseX402Evidence(args, opts = {}) {
+  // Acquire synchronously (before any await) so the bound is exact; never queue.
+  if (inFlight >= LIMITS.maxConcurrent) {
+    return err('BUSY', `appraisal capacity in use (${LIMITS.maxConcurrent} concurrent); retry later`);
+  }
+  inFlight++;
+  try {
+    return await appraise(args, opts);
+  } catch {
+    return err('TOOL_INTERNAL_ERROR', 'appraisal tool failed internally');
+  } finally {
+    inFlight--;
+  }
+}
+
+async function appraise(args, opts) {
   const env = opts.env || process.env;
   const timeoutMs = Number.isInteger(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : LIMITS.timeoutMs;
   let request;
+  let refs;
   try {
-    const { artifacts, supplied } = buildRequest(args);
+    const built = await buildRequest(args, env);
+    refs = built.refs;
     const trust = loadOperatorTrust(env);
-    request = { artifacts, trust, supplied };
+    request = { artifacts: built.artifacts, trust, supplied: built.supplied };
   } catch (e) {
     if (e instanceof ToolError) return err(e.code, e.message);
     return err('TOOL_INTERNAL_ERROR', 'argument processing failed');
@@ -294,13 +385,18 @@ export async function handleAppraiseX402Evidence(args, opts = {}) {
     let report;
     try { report = JSON.parse(text); } catch { return err('APPRAISAL_INTERNAL_ERROR', 'appraisal output was not JSON'); }
     if (hasForbiddenKey(report)) return err('APPRAISAL_INTERNAL_ERROR', 'appraisal output carried an acceptance-shaped field; withheld');
-    return {
+    const out = {
       tool: TOOL_NAME,
       banner: BANNER,
       report_sha256: createHash('sha256').update(r.stdout).digest('hex'),
       report_rfc8785: text,
       report,
     };
+    if (refs.length) {
+      out.evidence_refs = refs;
+      out.evidence_refs_note = REFS_NOTE;
+    }
+    return out;
   }
   if (r.code === 2) {
     try {

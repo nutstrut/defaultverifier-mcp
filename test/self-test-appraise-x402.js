@@ -102,7 +102,7 @@ await test('tool definition: name, appraisal-only/presenter/dev-only description
   }
   const s = TOOL_DEFINITION.inputSchema;
   assert.equal(s.additionalProperties, false);
-  assert.deepEqual(Object.keys(s.properties).sort(), ['artifacts', 'chain_receipts', 'inclusion_evidence', 'payment_requirements']);
+  assert.deepEqual(Object.keys(s.properties).sort(), ['artifacts', 'chain_receipts', 'evidence_refs', 'inclusion_evidence', 'payment_requirements']);
   assert.deepEqual(s.required, ['artifacts']);
   assert.equal(s.properties.artifacts.maxItems, 8);
   for (const k of Object.keys(s.properties)) assert.equal(s.properties[k].items.additionalProperties, false);
