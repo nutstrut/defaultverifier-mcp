@@ -126,13 +126,13 @@ checked over the decompressed bytes). A digest proves byte identity, not provena
 | Variable | Default | Hard bound | Meaning |
 |---|---|---|---|
 | `DV_X402_EVIDENCE_REFS_ENABLED` | off | — | `1`/`true` enables `evidence_refs`; otherwise `EVIDENCE_REFS_DISABLED` |
-| `DV_MCP_AUTH_TOKEN_FILE` | unset | — | bearer-token file; **required** when refs are enabled (else the server refuses to start, exit 78) |
+| `DV_MCP_AUTH_TOKEN_FILE` | unset | — | bearer-token file; **required** for evidence refs (without it a refs call answers `AUTH_NOT_CONFIGURED`); an unusable configured file refuses start (exit 78) |
 | `DV_X402_REF_MAX_FILE_BYTES` | 8 MiB | 64 KiB .. 16 MiB | per reference: stored bytes and decompressed bytes |
 | `DV_X402_MAX_CALL_BYTES` | 16 MiB | 1 MiB .. 17 MiB, ≥ per-ref cap | cumulative decoded input per call |
 | `DV_X402_APPRAISAL_TIMEOUT_MS` | 60000 | 1000 .. 120000 | subprocess timeout (SIGKILL) |
 
-Concurrency is fixed at 2 (third call → `BUSY`, no queue). Any invalid or out-of-bound value refuses start (exit 78, message
-names only the variable). For the authentic 11.7 MB bundle set `DV_X402_REF_MAX_FILE_BYTES=12582912` (12 MiB); above 12 MiB
+Concurrency is fixed at 2 (third call → `BUSY`, no queue). An invalid or out-of-bound value disables the appraisal tool (message
+names only the variable); the other tools are unaffected. For the authentic 11.7 MB bundle set `DV_X402_REF_MAX_FILE_BYTES=12582912` (12 MiB); above 12 MiB
 also raise the timeout (a dense 15.4 MiB synthetic bundle needed ~64 s). Measurements: D59 transport report.
 
 * **Authentication:** with a token file configured, every request to `/mcp` needs `Authorization: Bearer <token>` (checked
@@ -141,8 +141,12 @@ also raise the timeout (a dense 15.4 MiB synthetic bundle needed ~64 s). Measure
   containing one token of 32–512 `[A-Za-z0-9._~+/=-]` characters (e.g. `openssl rand -base64 48 | tr -d '\n'`). It is read
   once at startup (rotate = replace file + restart). `/healthz` is unauthenticated. Without a token file and with refs off
   the server runs unauthenticated, as before — localhost development only.
-* **GET / DELETE `/mcp` → 405 `Allow: POST`** (Stage 2). The server is stateless and offers no SSE stream or sessions; MCP
-  Streamable HTTP clients treat 405 on GET as "no stream". The bearer check still runs first (401 when unauthenticated).
+* **GET / DELETE `/mcp`:** legacy behaviour by default (GET opens an SSE stream, DELETE answers 200), unchanged for existing
+  clients. `DV_MCP_STATELESS_405=1` opts in to 405 `Allow: POST` (the server is stateless and offers no SSE stream or
+  sessions; MCP Streamable HTTP clients treat 405 on GET as "no stream"). The bearer check still runs first.
+* **Fault isolation (compatibility gate):** an invalid `DV_X402_*` value disables only `appraise_x402_evidence` (it answers
+  `CONFIG_INVALID`); the four verification tools keep serving. Only an unusable `DV_MCP_AUTH_TOKEN_FILE` stops the server
+  (exit 78), because authentication guards every tool and the server never falls back to serving unauthenticated.
 * **Retention (operator policy):** the server never writes, renames or deletes anything in `DV_X402_EVIDENCE_DIR`. The
   operator owns placement and deletion. Recommended: create the directory with `install -d -m 0700`, store copies (not hard
   links), keep a file only as long as a pending appraisal needs it (default suggestion: 7 days), and prune with

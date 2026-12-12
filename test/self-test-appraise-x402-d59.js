@@ -471,22 +471,48 @@ const initBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize',
 const post = (url, headers = {}, body = initBody) => fetch(url, { method: 'POST', body,
   headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers } });
 
-await test('server refuses to start (exit 78, sanitized message) when refs are enabled without a valid token, or limits are invalid', async () => {
+await test('server refuses to start (exit 78, sanitized message) only when a configured bearer token file is unusable', async () => {
   const loose = join(tmp, 'token-loose');
   writeFileSync(loose, TOKEN, { mode: 0o644 }); chmodSync(loose, 0o644);
   const cases = [
-    { DV_X402_EVIDENCE_REFS_ENABLED: '1' },
     { DV_X402_EVIDENCE_REFS_ENABLED: '1', DV_MCP_AUTH_TOKEN_FILE: loose },
     { DV_X402_EVIDENCE_REFS_ENABLED: '1', DV_MCP_AUTH_TOKEN_FILE: join(tmp, 'nope') },
-    { DV_MCP_AUTH_TOKEN_FILE: loose }, // a configured but unusable token file also refuses start
-    { DV_X402_EVIDENCE_REFS_ENABLED: '1', DV_MCP_AUTH_TOKEN_FILE: TOKEN_FILE, DV_X402_REF_MAX_FILE_BYTES: String(32 * MiB) },
-    { DV_X402_APPRAISAL_TIMEOUT_MS: '3600000' },
+    { DV_MCP_AUTH_TOKEN_FILE: loose }, // auth guards every tool: never fall back to serving unauthenticated
   ];
   for (const env of cases) {
     const s = await startServer({ ...libEnv, ...env });
     assert.equal(s.exitCode, 78, `expected refusal for ${Object.keys(env).join(',')}; got ${JSON.stringify(s).slice(0, 200)}`);
     assert.match(s.stderr, /^CONFIG_INVALID: .*refusing to start\n$/);
     assertSanitized(s.stderr);
+  }
+});
+
+await test('compatibility gate: invalid x402 appraisal config disables ONLY appraise_x402_evidence; the four legacy tools keep serving', async () => {
+  const receipt = JSON.parse(readFileSync(join(root, 'fixtures', 'sar-v0.1-pass.json'), 'utf8'));
+  const cases = [
+    [{ DV_X402_EVIDENCE_REFS_ENABLED: '1' }, null, 'AUTH_NOT_CONFIGURED'], // refs without a token: appraisal fails closed
+    [{ DV_X402_EVIDENCE_REFS_ENABLED: '1', DV_MCP_AUTH_TOKEN_FILE: TOKEN_FILE, DV_X402_REF_MAX_FILE_BYTES: String(32 * MiB) }, TOKEN, 'CONFIG_INVALID'],
+    [{ DV_X402_APPRAISAL_TIMEOUT_MS: '3600000' }, null, 'CONFIG_INVALID'],
+    [{ DV_X402_EVIDENCE_REFS_ENABLED: 'maybe' }, null, 'CONFIG_INVALID'],
+  ];
+  for (const [env, token, code] of cases) {
+    const s = await startServer({ ...libEnv, DV_X402_TRUST_PATH: SYNTH_REGISTRY, DV_X402_EVIDENCE_DIR: EV, ...env });
+    try {
+      assert.ok(s.child, `server must start for ${Object.keys(env).join(',')}: ${JSON.stringify(s).slice(0, 200)}`);
+      assert.match(s.stdout(), /x402 appraisal: DISABLED \(CONFIG_INVALID\)/);
+      assertSanitized(s.stdout());
+      const c = await mcpClient(s.url, token || undefined);
+      const { tools } = await c.listTools();
+      assert.deepEqual(tools.map((t) => t.name),
+        ['verify_receipt', 'get_verification_log', 'verify_portable_sar_receipt', 'verify_receipt_v02', TOOL_NAME]);
+      const v = await c.callTool({ name: 'verify_receipt', arguments: { receipt } });
+      assert.ok(!v.isError);
+      assert.equal(JSON.parse(v.content[0].text).status, 'PASS', 'legacy verify_receipt unaffected');
+      const a = await c.callTool({ name: TOOL_NAME, arguments: { artifacts: [ART], evidence_refs: inc('1'.repeat(64)) } });
+      assert.equal(a.isError, true);
+      assert.equal(JSON.parse(a.content[0].text).error_code, code);
+      await c.close();
+    } finally { await stopServer(s); }
   }
 });
 
@@ -535,10 +561,30 @@ await test('HTTP auth: missing / wrong / malformed bearer -> 401 before body par
   } finally { await stopServer(s); }
 });
 
-await test('Stage 2: GET / DELETE /mcp -> 405 Allow: POST at once (no idle SSE stream); unauthenticated -> 401 first; SDK client unaffected', async () => {
+await test('Stage 2 compatibility gate: DEFAULT keeps legacy GET (200 SSE) and DELETE (200) on /mcp; SDK client unaffected', async () => {
   const s = await startServer({ ...baseEnv() });
   try {
     assert.ok(s.child, JSON.stringify(s).slice(0, 300));
+    assert.match(s.stdout(), /GET\/DELETE \/mcp: legacy\n/);
+    const auth = { authorization: `Bearer ${TOKEN}`, accept: 'text/event-stream' };
+    const ac = new AbortController();
+    const g = await fetch(s.url, { method: 'GET', headers: auth, signal: ac.signal });
+    assert.equal(g.status, 200);
+    assert.match(g.headers.get('content-type') || '', /^text\/event-stream/);
+    ac.abort();
+    const d = await fetch(s.url, { method: 'DELETE', headers: { ...auth, accept: 'application/json, text/event-stream' } });
+    assert.equal(d.status, 200);
+    const c = await mcpClient(s.url, TOKEN);
+    assert.equal((await c.listTools()).tools.length, 5);
+    await c.close();
+  } finally { await stopServer(s); }
+});
+
+await test('Stage 2 opt-in DV_MCP_STATELESS_405=1: GET / DELETE /mcp -> 405 Allow: POST at once; unauthenticated -> 401 first; SDK client unaffected', async () => {
+  const s = await startServer({ ...baseEnv(), DV_MCP_STATELESS_405: '1' });
+  try {
+    assert.ok(s.child, JSON.stringify(s).slice(0, 300));
+    assert.match(s.stdout(), /GET\/DELETE \/mcp: 405 \(DV_MCP_STATELESS_405\)\n/);
     const auth = { authorization: `Bearer ${TOKEN}`, accept: 'text/event-stream' };
     for (const method of ['GET', 'DELETE']) {
       const t0 = Date.now();
@@ -605,7 +651,7 @@ if (!authReady) {
 if (!LIB_OK) {
   skip('BUSY at the concurrency limit over HTTP with max-size requests', 'library unavailable');
 } else {
-  await test(`HTTP: ${MAX_CONCURRENT} max-size (16 MiB) appraisals in flight + 1 -> BUSY immediately (no queue); both complete; no children left`, async () => {
+  await test(`HTTP: ${MAX_CONCURRENT} max-size (16 MiB) appraisals in flight + 1 -> BUSY immediately (no queue); legacy verify_receipt stays prompt; both complete; no children left`, async () => {
     writeFileSync(join(EV, `${GARBAGE.digest}.json`), GARBAGE.bytes);
     const s = await startServer({ ...baseEnv({ DV_X402_TRUST_PATH: SLOW.trust, DV_X402_REF_MAX_FILE_BYTES: String(16 * MiB),
       DV_X402_MAX_CALL_BYTES: String(17 * MiB) }) });
@@ -621,6 +667,15 @@ if (!LIB_OK) {
       assert.equal(busy.isError, true);
       assertError(JSON.parse(busy.content[0].text), 'BUSY');
       assert.ok(dt < 1500, `BUSY took ${dt} ms`);
+      // Compatibility gate: legacy tools stay available and prompt while the appraisal slots are saturated.
+      const receipt = JSON.parse(readFileSync(join(root, 'fixtures', 'sar-v0.1-pass.json'), 'utf8'));
+      for (let i = 0; i < 3; i++) {
+        const t1 = Date.now();
+        const v = await clients[2].callTool({ name: 'verify_receipt', arguments: { receipt } });
+        const dl = Date.now() - t1;
+        assert.equal(JSON.parse(v.content[0].text).status, 'PASS');
+        assert.ok(dl < 1500, `legacy verify_receipt took ${dl} ms during saturated appraisal`);
+      }
       for (const r of await Promise.all(inflight)) {
         assert.notEqual(r.isError, true, r.content[0].text.slice(0, 200));
         assert.equal(JSON.parse(r.content[0].text).evidence_refs[0].bytes, 16 * MiB);

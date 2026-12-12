@@ -36,19 +36,30 @@ import {
   TOOL_DEFINITION as appraiseX402EvidenceDef,
   handleAppraiseX402Evidence,
 } from './tools/appraiseX402Evidence.js';
-import { bearerMatches, resolveServerConfig } from './lib/x402Config.js';
+import { bearerMatches, loadTokenDigest, resolveServerConfig } from './lib/x402Config.js';
 
 const PORT = Number(process.env.PORT || 3013);
 const HOST = process.env.HOST || '127.0.0.1';
 const MCP_PATH = process.env.MCP_PATH || '/mcp';
 
+// Sanitized config messages: name the variable only, never its value or a path.
+const sanitized = (e) => (e?.code === 'CONFIG_INVALID' ? e.message : 'invalid configuration');
+// Bearer authentication guards EVERY tool, so a broken token file is fatal (fail closed, never serve unauthenticated).
 let CONFIG;
 try {
-  CONFIG = resolveServerConfig(process.env);
+  CONFIG = { tokenDigest: loadTokenDigest(process.env), limits: null, x402Error: null };
 } catch (e) {
-  // Sanitized: names the variable only, never its value or a path.
-  console.error(`CONFIG_INVALID: ${e?.code === 'CONFIG_INVALID' ? e.message : 'invalid configuration'}; refusing to start`);
+  console.error(`CONFIG_INVALID: ${sanitized(e)}; refusing to start`);
   process.exit(78); // EX_CONFIG
+}
+// x402 appraisal settings affect only appraise_x402_evidence (release compatibility gate: a fault in the new tool must
+// not make the legacy tools unavailable). An invalid value disables that one tool -- it re-resolves its configuration
+// per call and answers CONFIG_INVALID / AUTH_NOT_CONFIGURED -- while the legacy tools keep serving.
+try {
+  CONFIG.limits = resolveServerConfig(process.env).limits;
+} catch (e) {
+  CONFIG.x402Error = sanitized(e);
+  console.error(`CONFIG_INVALID (appraise_x402_evidence only): ${CONFIG.x402Error}; legacy tools unaffected`);
 }
 
 const TOOLS = [verifyReceiptDef, logDef, verifyPortableReceiptDef, verifyReceiptV02Def, appraiseX402EvidenceDef];
@@ -115,12 +126,17 @@ app.use(express.json({ limit: '1mb' }));
 app.get('/healthz', (_req, res) => res.json({ ok: true, server: 'DefaultVerifier MCP', version: '0.1.0', phase: 'A' }));
 
 // Stateless server (a fresh transport per request, no sessions): there is no server-to-client SSE stream to
-// offer. MCP Streamable HTTP lets such a server answer GET with 405; without this, the SDK opens an SSE stream
+// offer. MCP Streamable HTTP lets such a server answer GET with 405; without it, the SDK opens an SSE stream
 // that can never carry a message, and reverse proxies log it as an upstream read timeout (Stage 2 finding).
 // DELETE (session termination) is likewise meaningless without sessions. Runs after the bearer check.
-const methodNotAllowed = (_req, res) => res.set('Allow', 'POST').status(405).json({ error: 'method not allowed' });
-app.get(MCP_PATH, methodNotAllowed);
-app.delete(MCP_PATH, methodNotAllowed);
+// OPT-IN ONLY (release compatibility gate): the default keeps the legacy GET/DELETE behaviour byte-for-byte,
+// because a client that treats 405 as an error cannot be ruled out. Enable with DV_MCP_STATELESS_405=1.
+const STATELESS_405 = /^(1|true)$/i.test(process.env.DV_MCP_STATELESS_405 || '');
+if (STATELESS_405) {
+  const methodNotAllowed = (_req, res) => res.set('Allow', 'POST').status(405).json({ error: 'method not allowed' });
+  app.get(MCP_PATH, methodNotAllowed);
+  app.delete(MCP_PATH, methodNotAllowed);
+}
 
 app.all(MCP_PATH, async (req, res) => {
   console.log('MCP_REQ', req.body?.method, req.body?.params?.name);
@@ -161,7 +177,10 @@ app.use((err, _req, res, next) => {
 app.listen(PORT, HOST, () => {
   console.log(`DefaultVerifier MCP Phase A listening on http://${HOST}:${PORT}${MCP_PATH}`);
   console.log(`Tools: ${TOOLS.map((t) => t.name).join(', ')}`);
+  console.log(`GET/DELETE ${MCP_PATH}: ${STATELESS_405 ? '405 (DV_MCP_STATELESS_405)' : 'legacy'}`);
   console.log(`Auth: ${CONFIG.tokenDigest ? 'bearer token required' : 'NONE (localhost development only)'}; `
-    + `x402 evidence refs: ${CONFIG.limits.refsEnabled ? 'enabled' : 'disabled'}; ref cap ${CONFIG.limits.refMaxFileBytes} B, `
-    + `call cap ${CONFIG.limits.maxCallBytes} B, timeout ${CONFIG.limits.timeoutMs} ms, concurrency ${CONFIG.limits.maxConcurrent}`);
+    + (CONFIG.limits
+      ? `x402 evidence refs: ${CONFIG.limits.refsEnabled ? 'enabled' : 'disabled'}; ref cap ${CONFIG.limits.refMaxFileBytes} B, `
+        + `call cap ${CONFIG.limits.maxCallBytes} B, timeout ${CONFIG.limits.timeoutMs} ms, concurrency ${CONFIG.limits.maxConcurrent}`
+      : 'x402 appraisal: DISABLED (CONFIG_INVALID)'));
 });
