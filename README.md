@@ -93,27 +93,25 @@ Return entries from DefaultVerifier's local verification log (`/var/www/html/ver
 - Preserves the file's disclaimer and non-endorsement language
 - Does not add endorsement language
 
-## Development tool: `appraise_x402_evidence` (D57, NOT DEPLOYED, NOT REGISTERED)
+## Development tool: `appraise_x402_evidence` (D57–D59, NOT DEPLOYED, NOT REGISTERED)
 
 Additive and appraisal-only; the four tools above are byte-unchanged. It computes a `ds-evidence-appraisal/1-draft` report for
-x402 `exact` / EVM / EIP-3009 evidence (profile `ds.x402.exact-evm-eip3009.v0.1-candidate` `2-draft`) with the internal,
+x402 `exact` / EVM / EIP-3009 evidence (profile `ds.x402.exact-evm-eip3009.v0.1-candidate` `3-draft`, ratified for internal development only) with the internal,
 unpublished Python library `ds_evidence_appraisal` (Morpheus repo), run as a `python3 -I` subprocess.
 
 * **The MCP caller is the presenter.** Artifacts, payment requirements, chain receipts and inclusion evidence passed as
   arguments are all `presenter` origin. Trust is never an argument: the asset registry (optionally with relying-party block
-  anchors, registry `2-draft`) is read from the operator-configured file `DV_X402_TRUST_PATH` and recorded as `tool_default`.
+  anchors, registry `3-draft`) is read from the operator-configured file `DV_X402_TRUST_PATH` and recorded as `tool_default`.
 * **No acceptance.** The x402 acceptance predicate (`accept_x402`) requires relying-party trust with a pinned digest and the
   relying party's own requirements; an MCP presenter cannot supply those, so the tool never calls it and returns no
   accept/valid/pass field. The banner states the report is not a credential, acceptance, proof of payment, finality or delivery.
 * **Configuration:** `DV_X402_TRUST_PATH` (required), `DV_APPRAISAL_PYTHONPATH` (required; the library `src` path),
   `DV_APPRAISAL_PYTHON` (optional; point it at an isolated venv holding `rfc8785` and `cryptography` — `python3 -I` hides the
   user site-packages).
-* **Limits:** 1–8 artifacts, ≤ 8 items per supplied kind, 4 MiB per item, 16 MiB total, 60 s timeout. **Over HTTP the shared
-  `express.json` body limit (1 MB, unchanged) is the real ceiling:** an authentic Base mainnet inclusion bundle (all receipts of
-  one block, 2–4 MB) does not fit, so anchored inclusion over MCP works only for small blocks. Raising the shared limit would
-  change behaviour for every tool and is a separate decision.
-* **Errors** are returned as `{error_code, message}` in a normal result (`isError` is not set; changing that touches the shared
-  handler).
+* **Limits:** 1–8 artifacts, ≤ 8 items per supplied kind, 4 MiB per item, 16 MiB total, 60 s timeout. **Inline arguments are
+  still capped by the shared `express.json` body limit (1 MB, unchanged).** Larger evidence, such as an authentic Base mainnet
+  inclusion bundle, is passed by digest reference (`evidence_refs`, below), not inline.
+* **Errors** are returned as `{error_code, message}` with `isError: true` on the tool result (D58).
 * Tests: `npm run test:appraise-x402` (needs the Morpheus library path; skips with a message when absent).
 * Gates: development only. Registration, publication, deployment and exposure (nginx) are not authorized; the library has no
   licence grant (`LICENSE-STATUS.md`).
@@ -143,6 +141,8 @@ also raise the timeout (a dense 15.4 MiB synthetic bundle needed ~64 s). Measure
   containing one token of 32–512 `[A-Za-z0-9._~+/=-]` characters (e.g. `openssl rand -base64 48 | tr -d '\n'`). It is read
   once at startup (rotate = replace file + restart). `/healthz` is unauthenticated. Without a token file and with refs off
   the server runs unauthenticated, as before — localhost development only.
+* **GET / DELETE `/mcp` → 405 `Allow: POST`** (Stage 2). The server is stateless and offers no SSE stream or sessions; MCP
+  Streamable HTTP clients treat 405 on GET as "no stream". The bearer check still runs first (401 when unauthenticated).
 * **Retention (operator policy):** the server never writes, renames or deletes anything in `DV_X402_EVIDENCE_DIR`. The
   operator owns placement and deletion. Recommended: create the directory with `install -d -m 0700`, store copies (not hard
   links), keep a file only as long as a pending appraisal needs it (default suggestion: 7 days), and prune with
