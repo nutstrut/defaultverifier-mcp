@@ -19,7 +19,7 @@ import net from 'node:net';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {
-  TOOL_DEFINITION, TOOL_NAME, BANNER, LIMITS, handleAppraiseX402Evidence, scrub,
+  TOOL_DEFINITION, TOOL_NAME, TOOL_CONTRACT, BANNER, LIMITS, handleAppraiseX402Evidence, scrub,
 } from '../src/tools/appraiseX402Evidence.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -66,6 +66,7 @@ function assertNoAbsPath(obj) {
 }
 function assertError(r, code) {
   assert.equal(r.tool, TOOL_NAME);
+  assert.equal(r.tool_contract, TOOL_CONTRACT);
   assert.equal(r.error_code, code, `expected ${code}, got ${JSON.stringify(r).slice(0, 300)}`);
   assert.equal(typeof r.message, 'string');
   assert.equal(r.report, undefined);
@@ -107,6 +108,12 @@ await test('tool definition: name, appraisal-only/presenter/dev-only description
   assert.equal(s.properties.artifacts.maxItems, 8);
   for (const k of Object.keys(s.properties)) assert.equal(s.properties[k].items.additionalProperties, false);
   assert.ok(!JSON.stringify(s).includes('"trust"'));
+});
+
+await test('versioned wrapper contract: tool_contract is a fixed, versioned identifier', async () => {
+  assert.equal(TOOL_CONTRACT, 'ds.mcp.appraise-x402-evidence/1-draft');
+  const r = await handleAppraiseX402Evidence({ artifacts: [{ ref: 'a', json: '{}' }] }, { env: envWith(null) });
+  assert.deepEqual(Object.keys(r), ['tool', 'tool_contract', 'error_code', 'message']);
 });
 
 await test('trust passed as an argument is rejected (schema), before any trust/library use', async () => {
@@ -192,6 +199,7 @@ if (!LIB_OK) {
         chain_receipts: [{ id: 'rc', base64: 'AAEC' }],
       }, { env });
       assert.equal(r.error_code, undefined, JSON.stringify(r));
+      assert.equal(r.tool_contract, TOOL_CONTRACT);
       assert.equal(r.banner, BANNER);
       assert.equal(r.report.artifacts[0].format, 'unrecognized');
       assert.deepEqual(r.report.claims, []);

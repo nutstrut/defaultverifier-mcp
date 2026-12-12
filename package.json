@@ -13,7 +13,7 @@
     "test:appraise-x402-d59": "node test/self-test-appraise-x402-d59.js"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "canonicalize": "^2.0.0",
     "express": "^4.19.2"
   },

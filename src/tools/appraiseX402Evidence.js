@@ -21,7 +21,10 @@
  * start without it). The per-reference cap, per-call cap and timeout are operator-configurable within hard bounds
  * (../lib/x402Config.js); invalid configuration -> CONFIG_INVALID.
  *
- * Errors are returned as {tool, error_code, message} (no paths, no tracebacks); src/index.js flags them `isError: true`.
+ * Errors are returned as {tool, tool_contract, error_code, message} (no paths, no tracebacks); src/index.js flags them
+ * `isError: true`. Every result (success or error) carries `tool_contract` (TOOL_CONTRACT below), the version of THIS wrapper
+ * shape; the library report inside carries its own `contract` and per-artifact profile id/version. A consumer must reject an
+ * unknown tool_contract rather than guess. Any change to the wrapper's field set or meaning bumps TOOL_CONTRACT.
  * At most LIMITS.maxConcurrent calls run at once; excess calls get error_code BUSY immediately (no unbounded queue).
  *
  * Execution: `<DV_APPRAISAL_PYTHON|python3> -I src/lib/appraise_x402_driver.py <DV_APPRAISAL_PYTHONPATH>` with an
@@ -41,6 +44,7 @@ const _here = dirname(fileURLToPath(import.meta.url));
 const DRIVER = join(_here, '..', 'lib', 'appraise_x402_driver.py');
 
 export const TOOL_NAME = 'appraise_x402_evidence';
+export const TOOL_CONTRACT = 'ds.mcp.appraise-x402-evidence/1-draft';
 export const BANNER = 'Computed appraisal report — not a credential, not an acceptance decision, not proof of payment, '
   + 'settlement finality or delivery. Trust: operator-configured tool_default.';
 
@@ -151,7 +155,7 @@ class ToolError extends Error {
 }
 
 function err(code, message) {
-  return { tool: TOOL_NAME, error_code: code, message: scrub(message) };
+  return { tool: TOOL_NAME, tool_contract: TOOL_CONTRACT, error_code: code, message: scrub(message) };
 }
 
 /** Remove anything shaped like an absolute filesystem path from text that may reach the caller. */
@@ -431,6 +435,7 @@ async function appraise(args, opts) {
     if (hasForbiddenKey(report)) return err('APPRAISAL_INTERNAL_ERROR', 'appraisal output carried an acceptance-shaped field; withheld');
     const out = {
       tool: TOOL_NAME,
+      tool_contract: TOOL_CONTRACT,
       banner: BANNER,
       report_sha256: createHash('sha256').update(r.stdout).digest('hex'),
       report_rfc8785: text,
