@@ -35,9 +35,11 @@ export const REF_RE = /^[0-9a-f]{64}$/;
 
 export const REF_LIMITS = Object.freeze({
   maxRefs: 4, // per call
-  maxFileBytes: 8 * 1024 * 1024, // on-disk bytes per file (.json or .json.gz)
-  maxDecompressedBytes: 8 * 1024 * 1024, // JSON bytes per reference after decompression
-  maxGzipRatio: 256, // decompressed / compressed
+  // DEFAULT per-reference caps (D59: operator-configurable via DV_X402_REF_MAX_FILE_BYTES within a hard bound; see
+  // x402Config.js). The same value bounds the stored bytes (.json or .json.gz) and the decompressed JSON bytes.
+  maxFileBytes: 8 * 1024 * 1024,
+  maxDecompressedBytes: 8 * 1024 * 1024,
+  maxGzipRatio: 256, // decompressed / compressed (fixed)
 });
 
 export class RefError extends Error {
@@ -70,7 +72,7 @@ export async function resolveEvidenceDir(env) {
 const OPEN_FLAGS = FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK | (FS.O_CLOEXEC || 0);
 
 /** Open `<realDir>/<name>` safely. Returns a FileHandle, or null if the name does not exist. Throws RefError otherwise. */
-async function openInside(realDir, name) {
+async function openInside(realDir, name, maxFileBytes) {
   const p = join(realDir, name);
   let fh;
   try {
@@ -98,19 +100,23 @@ async function openInside(realDir, name) {
     if (real !== p || !real.startsWith(realDir + sep) || pst.dev !== st.dev || pst.ino !== st.ino || !pst.isFile()) {
       throw new RefError('REF_NOT_REGULAR_FILE', 'referenced evidence does not resolve to a regular file inside the evidence directory');
     }
-    if (st.size > REF_LIMITS.maxFileBytes) {
-      throw new RefError('REF_TOO_LARGE', `referenced evidence file exceeds ${REF_LIMITS.maxFileBytes} bytes`);
+    if (st.size > maxFileBytes) {
+      throw new RefError('REF_TOO_LARGE', `referenced evidence file exceeds ${maxFileBytes} bytes`);
     }
-    return fh;
+    return { fh, size: st.size };
   } catch (e) {
     await fh.close().catch(() => {});
     throw e;
   }
 }
 
-/** Read at most `cap` bytes from the handle; error if more exist (size is never trusted). */
-async function readCapped(fh, cap) {
-  const buf = Buffer.allocUnsafe(cap + 1);
+/**
+ * Read the file through the handle. The buffer is sized from fstat (D59: no longer always cap+1), plus one byte so a file
+ * that grew after fstat is detected; the size is never trusted beyond that: more bytes than fstat reported -> refused.
+ */
+async function readCapped(fh, size, cap) {
+  if (size > cap) throw new RefError('REF_TOO_LARGE', `referenced evidence file exceeds ${cap} bytes`);
+  const buf = Buffer.allocUnsafe(size + 1);
   let n = 0;
   for (;;) {
     let r;
@@ -121,7 +127,10 @@ async function readCapped(fh, cap) {
     }
     if (r.bytesRead === 0) break;
     n += r.bytesRead;
-    if (n > cap) throw new RefError('REF_TOO_LARGE', `referenced evidence file exceeds ${cap} bytes`);
+    if (n > size) {
+      throw new RefError(n > cap ? 'REF_TOO_LARGE' : 'REF_UNREADABLE',
+        n > cap ? `referenced evidence file exceeds ${cap} bytes` : 'referenced evidence changed while being read');
+    }
   }
   return buf.subarray(0, n);
 }
@@ -163,26 +172,28 @@ const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
  * inline inputs) and `maxTotal` its cap.
  * Returns { bytes, encoding: 'json' | 'gzip', stored_bytes }.
  */
-export async function resolveRef(realDir, ref, budget, maxTotal) {
+export async function resolveRef(realDir, ref, budget, maxTotal, maxFileBytes = REF_LIMITS.maxFileBytes) {
   if (typeof ref !== 'string' || !REF_RE.test(ref)) {
     throw new RefError('REF_INVALID', 'a reference must be exactly 64 lowercase hex characters (a SHA-256 digest); paths are not accepted');
   }
   let encoding = 'json';
-  let fh = await openInside(realDir, `${ref}.json`);
-  if (!fh) {
+  let opened = await openInside(realDir, `${ref}.json`, maxFileBytes);
+  if (!opened) {
     encoding = 'gzip';
-    fh = await openInside(realDir, `${ref}.json.gz`);
+    opened = await openInside(realDir, `${ref}.json.gz`, maxFileBytes);
   }
-  if (!fh) throw new RefError('REF_NOT_FOUND', 'no evidence with this digest is present in the operator evidence directory');
+  if (!opened) throw new RefError('REF_NOT_FOUND', 'no evidence with this digest is present in the operator evidence directory');
   let stored;
   try {
-    stored = await readCapped(fh, encoding === 'json' ? Math.min(REF_LIMITS.maxFileBytes, REF_LIMITS.maxDecompressedBytes)
-      : REF_LIMITS.maxFileBytes);
+    stored = await readCapped(opened.fh, opened.size, maxFileBytes);
   } finally {
-    await fh.close().catch(() => {});
+    await opened.fh.close().catch(() => {});
   }
-  const bytes = encoding === 'gzip' ? await gunzipBounded(stored) : stored;
+  const storedBytes = stored.length;
+  let bytes = encoding === 'gzip' ? await gunzipBounded(stored, maxFileBytes) : stored;
+  stored = null; // release the compressed copy before hashing/parsing
   if (budget.total + bytes.length > maxTotal) {
+    bytes = null;
     throw new RefError('INPUT_TOO_LARGE', `total input exceeds ${maxTotal} bytes`);
   }
   if (createHash('sha256').update(bytes).digest('hex') !== ref) {
@@ -194,5 +205,5 @@ export async function resolveRef(realDir, ref, budget, maxTotal) {
     throw new RefError('REF_NOT_JSON', 'referenced evidence is not strict UTF-8 JSON');
   }
   budget.total += bytes.length;
-  return { bytes, encoding, stored_bytes: stored.length };
+  return { bytes, encoding, stored_bytes: storedBytes };
 }

@@ -9,6 +9,13 @@
  *   - appraise_x402_evidence: x402 evidence APPRAISAL only (development only; presenter-origin inputs,
  *     operator-configured tool_default trust; no acceptance decision)
  *
+ * Authentication (D59): if DV_MCP_AUTH_TOKEN_FILE is set, every request to MCP_PATH must carry
+ * `Authorization: Bearer <token>` (constant-time digest compare; checked BEFORE the body is parsed). Enabling the x402
+ * evidence-reference capability (DV_X402_EVIDENCE_REFS_ENABLED=1) REQUIRES the token file: without a valid one the server
+ * refuses to start (fail closed). Any invalid x402 limit configuration also refuses start. /healthz stays unauthenticated
+ * (it returns only a static liveness document). The token is read once at startup; rotate by replacing the file and
+ * restarting.
+ *
  * Dev port: 127.0.0.1:3013
  * Does not touch production nginx/pm2/settlement-witness-mcp.
  */
@@ -29,10 +36,20 @@ import {
   TOOL_DEFINITION as appraiseX402EvidenceDef,
   handleAppraiseX402Evidence,
 } from './tools/appraiseX402Evidence.js';
+import { bearerMatches, resolveServerConfig } from './lib/x402Config.js';
 
 const PORT = Number(process.env.PORT || 3013);
 const HOST = process.env.HOST || '127.0.0.1';
 const MCP_PATH = process.env.MCP_PATH || '/mcp';
+
+let CONFIG;
+try {
+  CONFIG = resolveServerConfig(process.env);
+} catch (e) {
+  // Sanitized: names the variable only, never its value or a path.
+  console.error(`CONFIG_INVALID: ${e?.code === 'CONFIG_INVALID' ? e.message : 'invalid configuration'}; refusing to start`);
+  process.exit(78); // EX_CONFIG
+}
 
 const TOOLS = [verifyReceiptDef, logDef, verifyPortableReceiptDef, verifyReceiptV02Def, appraiseX402EvidenceDef];
 const HANDLERS = {
@@ -86,6 +103,13 @@ function buildServer() {
 }
 
 const app = express();
+if (CONFIG.tokenDigest) {
+  // Before body parsing: unauthenticated requests never reach the JSON parser or the MCP server.
+  app.use(MCP_PATH, (req, res, next) => {
+    if (bearerMatches(req.headers.authorization, CONFIG.tokenDigest)) return next();
+    res.set('WWW-Authenticate', 'Bearer').status(401).json({ error: 'unauthorized' });
+  });
+}
 app.use(express.json({ limit: '1mb' }));
 
 app.get('/healthz', (_req, res) => res.json({ ok: true, server: 'DefaultVerifier MCP', version: '0.1.0', phase: 'A' }));
@@ -129,4 +153,7 @@ app.use((err, _req, res, next) => {
 app.listen(PORT, HOST, () => {
   console.log(`DefaultVerifier MCP Phase A listening on http://${HOST}:${PORT}${MCP_PATH}`);
   console.log(`Tools: ${TOOLS.map((t) => t.name).join(', ')}`);
+  console.log(`Auth: ${CONFIG.tokenDigest ? 'bearer token required' : 'NONE (localhost development only)'}; `
+    + `x402 evidence refs: ${CONFIG.limits.refsEnabled ? 'enabled' : 'disabled'}; ref cap ${CONFIG.limits.refMaxFileBytes} B, `
+    + `call cap ${CONFIG.limits.maxCallBytes} B, timeout ${CONFIG.limits.timeoutMs} ms, concurrency ${CONFIG.limits.maxConcurrent}`);
 });

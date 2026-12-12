@@ -16,7 +16,7 @@ import {
   existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, chmodSync, createWriteStream, linkSync,
 } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { gzipSync, createGzip } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, delimiter } from 'node:path';
@@ -72,7 +72,13 @@ writeFileSync(SYNTH_REGISTRY, JSON.stringify({
     address: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', eip712_name: 'USD Coin', eip712_version: '2' }],
 }));
 const libEnv = libraryEnv();
-const envFor = (trust, dir = EV) => ({ ...libEnv, DV_X402_TRUST_PATH: trust, ...(dir ? { DV_X402_EVIDENCE_DIR: dir } : {}) });
+// D59: evidence refs are disabled by default and require bearer authentication; this suite enables both with a THROWAWAY
+// token generated here (0600 file in the temporary workspace, deleted at the end). D59 behaviour has its own suite.
+const TOKEN = randomBytes(32).toString('hex');
+const TOKEN_FILE = join(tmp, 'throwaway-token');
+writeFileSync(TOKEN_FILE, TOKEN, { mode: 0o600 });
+const envFor = (trust, dir = EV) => ({ ...libEnv, DV_X402_TRUST_PATH: trust, DV_X402_EVIDENCE_REFS_ENABLED: '1',
+  DV_MCP_AUTH_TOKEN_FILE: TOKEN_FILE, ...(dir ? { DV_X402_EVIDENCE_DIR: dir } : {}) });
 
 /** Place bytes in a directory under their own digest (as an operator would). */
 function place(dir, bytes, { gz = false, name } = {}) {
@@ -434,7 +440,8 @@ await test('MCP end-to-end: ref call ok (no isError); tool errors carry isError:
     });
     const url = `http://127.0.0.1:${port}/mcp`;
     const client = new Client({ name: 'self-test-appraise-x402-refs', version: '0' });
-    await client.connect(new StreamableHTTPClientTransport(new URL(url)));
+    await client.connect(new StreamableHTTPClientTransport(new URL(url),
+      { requestInit: { headers: { authorization: `Bearer ${TOKEN}` } } }));
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map((t) => t.name),
       ['verify_receipt', 'get_verification_log', 'verify_portable_sar_receipt', 'verify_receipt_v02', 'appraise_x402_evidence']);
@@ -466,12 +473,12 @@ await test('MCP end-to-end: ref call ok (no isError); tool errors carry isError:
         params: { name: TOOL_NAME, arguments: { artifacts: [ART], inclusion_evidence: [{ id: 'inc', json: BIG.bytes.toString('utf8') }] } } });
       assert.ok(Buffer.byteLength(body) > 1024 * 1024);
       const res = await fetch(url, { method: 'POST', body,
-        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' } });
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${TOKEN}` } });
       assert.equal(res.status, 413);
       const text = await res.text();
       assert.ok(!text.includes(tmp) && !text.includes(root) && !/node_modules|at \w+ \(/.test(text), '413 body leaks a path/stack');
       assert.deepEqual(JSON.parse(text), { error: 'request body too large' });
-      const bad = await fetch(url, { method: 'POST', body: '{bad', headers: { 'content-type': 'application/json' } });
+      const bad = await fetch(url, { method: 'POST', body: '{bad', headers: { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}` } });
       assert.equal(bad.status, 400);
       assert.deepEqual(await bad.json(), { error: 'bad request' });
     }

@@ -9,7 +9,8 @@
     "test": "node test/self-test.js",
     "test:v02": "node test/self-test-v02.js",
     "test:appraise-x402": "node test/self-test-appraise-x402.js",
-    "test:appraise-x402-refs": "node test/self-test-appraise-x402-refs.js"
+    "test:appraise-x402-refs": "node test/self-test-appraise-x402-refs.js",
+    "test:appraise-x402-d59": "node test/self-test-appraise-x402-d59.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",

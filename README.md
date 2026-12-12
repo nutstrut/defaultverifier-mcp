@@ -118,6 +118,40 @@ unpublished Python library `ds_evidence_appraisal` (Morpheus repo), run as a `py
 * Gates: development only. Registration, publication, deployment and exposure (nginx) are not authorized; the library has no
   licence grant (`LICENSE-STATUS.md`).
 
+### Evidence references, authentication and limits (D58/D59, development only)
+
+Large evidence (e.g. a 599-header Base output-root bundle, 11.7 MB) is passed **by reference**, never inline and never by URL:
+`evidence_refs: [{id, kind, sha256}]` selects `<sha256>.json` or `<sha256>.json.gz` in the operator directory
+`DV_X402_EVIDENCE_DIR` (absolute, not group/world-writable; files are single-link regular files, opened `O_NOFOLLOW`, SHA-256
+checked over the decompressed bytes). A digest proves byte identity, not provenance; referenced evidence is presenter-origin.
+
+| Variable | Default | Hard bound | Meaning |
+|---|---|---|---|
+| `DV_X402_EVIDENCE_REFS_ENABLED` | off | — | `1`/`true` enables `evidence_refs`; otherwise `EVIDENCE_REFS_DISABLED` |
+| `DV_MCP_AUTH_TOKEN_FILE` | unset | — | bearer-token file; **required** when refs are enabled (else the server refuses to start, exit 78) |
+| `DV_X402_REF_MAX_FILE_BYTES` | 8 MiB | 64 KiB .. 16 MiB | per reference: stored bytes and decompressed bytes |
+| `DV_X402_MAX_CALL_BYTES` | 16 MiB | 1 MiB .. 17 MiB, ≥ per-ref cap | cumulative decoded input per call |
+| `DV_X402_APPRAISAL_TIMEOUT_MS` | 60000 | 1000 .. 120000 | subprocess timeout (SIGKILL) |
+
+Concurrency is fixed at 2 (third call → `BUSY`, no queue). Any invalid or out-of-bound value refuses start (exit 78, message
+names only the variable). For the authentic 11.7 MB bundle set `DV_X402_REF_MAX_FILE_BYTES=12582912` (12 MiB); above 12 MiB
+also raise the timeout (a dense 15.4 MiB synthetic bundle needed ~64 s). Measurements: D59 transport report.
+
+* **Authentication:** with a token file configured, every request to `/mcp` needs `Authorization: Bearer <token>` (checked
+  before body parsing; SHA-256 digests compared with `timingSafeEqual`; 401 + `WWW-Authenticate: Bearer` otherwise).
+  The file must be an absolute, non-symlink, single-link regular file owned by the server user with mode `0600`/`0400`,
+  containing one token of 32–512 `[A-Za-z0-9._~+/=-]` characters (e.g. `openssl rand -base64 48 | tr -d '\n'`). It is read
+  once at startup (rotate = replace file + restart). `/healthz` is unauthenticated. Without a token file and with refs off
+  the server runs unauthenticated, as before — localhost development only.
+* **Retention (operator policy):** the server never writes, renames or deletes anything in `DV_X402_EVIDENCE_DIR`. The
+  operator owns placement and deletion. Recommended: create the directory with `install -d -m 0700`, store copies (not hard
+  links), keep a file only as long as a pending appraisal needs it (default suggestion: 7 days), and prune with
+  `node scripts/prune-evidence-dir.mjs --dir <dir> --older-than-days 7` (dry run; add `--apply` to delete). The script
+  only removes regular files named `<64 hex>.json` / `<64 hex>.json.gz` directly inside `<dir>` older than N days; it never
+  follows symlinks (a symlinked `<dir>` is refused) and never recurses.
+* Tests: `npm run test:appraise-x402-refs` (D58 transport) and `npm run test:appraise-x402-d59` (auth, flag, bounds,
+  authentic bundle by reference over MCP, prune).
+
 ## Boundaries (what DefaultVerifier does NOT claim)
 
 - Does not prove payment finality

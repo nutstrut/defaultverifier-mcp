@@ -16,6 +16,11 @@
  * select, by SHA-256 digest only, a JSON file the OPERATOR placed in DV_X402_EVIDENCE_DIR (see ../lib/evidenceRefs.js). A
  * reference proves byte identity, not provenance; referenced evidence is still presenter-origin; trust is never referenceable.
  *
+ * D59: the evidence-reference capability is OFF unless DV_X402_EVIDENCE_REFS_ENABLED=1, and enabling it requires a valid
+ * bearer-token file (DV_MCP_AUTH_TOKEN_FILE; src/index.js enforces the bearer check on the HTTP transport and refuses to
+ * start without it). The per-reference cap, per-call cap and timeout are operator-configurable within hard bounds
+ * (../lib/x402Config.js); invalid configuration -> CONFIG_INVALID.
+ *
  * Errors are returned as {tool, error_code, message} (no paths, no tracebacks); src/index.js flags them `isError: true`.
  * At most LIMITS.maxConcurrent calls run at once; excess calls get error_code BUSY immediately (no unbounded queue).
  *
@@ -30,6 +35,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { REF_LIMITS, RefError, resolveEvidenceDir, resolveRef } from '../lib/evidenceRefs.js';
+import { ConfigError, MAX_CONCURRENT, loadTokenDigest, resolveX402Limits } from '../lib/x402Config.js';
 
 const _here = dirname(fileURLToPath(import.meta.url));
 const DRIVER = join(_here, '..', 'lib', 'appraise_x402_driver.py');
@@ -42,6 +48,7 @@ export const REFS_NOTE = 'evidence_refs: each digest proves only that the apprai
   + 'SHA-256 (byte identity). It does not prove who produced them or where they came from (provenance). The operator stored '
   + 'the file; the presenter selected it; it was appraised as presenter-origin input.';
 
+// maxTotalBytes / timeoutMs are the DEFAULTS; the effective values come from x402Config.js (operator-configurable, bounded).
 export const LIMITS = Object.freeze({
   maxItemBytes: 4 * 1024 * 1024,
   maxTotalBytes: 16 * 1024 * 1024,
@@ -52,7 +59,7 @@ export const LIMITS = Object.freeze({
   timeoutMs: 60_000,
   maxStdoutBytes: 8 * 1024 * 1024,
   maxStderrBytes: 64 * 1024,
-  maxConcurrent: 2,
+  maxConcurrent: MAX_CONCURRENT,
 });
 
 const ID_RE = /^[a-z][a-z0-9_-]*$/;
@@ -129,7 +136,8 @@ export const TOOL_DEFINITION = {
           additionalProperties: false,
         },
         description: 'Large presenter-origin inputs selected BY DIGEST ONLY from the operator-configured evidence directory '
-          + '(for bundles that exceed the 1 MB request limit). The digest proves byte identity, not provenance: the operator '
+          + '(for bundles that exceed the 1 MB request limit; disabled unless the operator enables it). The digest proves '
+          + 'byte identity, not provenance: the operator '
           + 'stored the file, the presenter selected it. No paths or URLs are accepted; trust can never be referenced.',
       },
     },
@@ -189,11 +197,11 @@ function decodeItem(item, idKey, where, budget) {
   }
   if (bytes.length > LIMITS.maxItemBytes) throw new ToolError('INPUT_TOO_LARGE', `${where}: item exceeds ${LIMITS.maxItemBytes} bytes`);
   budget.total += bytes.length;
-  if (budget.total > LIMITS.maxTotalBytes) throw new ToolError('INPUT_TOO_LARGE', `total input exceeds ${LIMITS.maxTotalBytes} bytes`);
+  if (budget.total > budget.max) throw new ToolError('INPUT_TOO_LARGE', `total input exceeds ${budget.max} bytes`);
   return { id, b64: bytes.toString('base64') };
 }
 
-async function buildRequest(args, env) {
+async function buildRequest(args, env, cfg) {
   if (!isPlainObject(args)) throw new ToolError('SCHEMA_VIOLATION', 'arguments must be an object');
   const allowed = new Set(['artifacts', 'evidence_refs', ...SUPPLIED_ARGS.map(([k]) => k)]);
   for (const k of Object.keys(args)) {
@@ -201,7 +209,7 @@ async function buildRequest(args, env) {
       throw new ToolError('SCHEMA_VIOLATION', `property not allowed: ${k.slice(0, 64)} (trust is operator-configured, never an argument)`);
     }
   }
-  const budget = { total: 0 };
+  const budget = { total: 0, max: cfg.maxCallBytes };
   if (!Array.isArray(args.artifacts) || args.artifacts.length < 1) {
     throw new ToolError('SCHEMA_VIOLATION', 'artifacts must be a non-empty array');
   }
@@ -225,14 +233,18 @@ async function buildRequest(args, env) {
       supplied.push({ id, kind, b64 });
     });
   }
-  const refs = await resolveRefs(args.evidence_refs, env, budget, supplied);
+  const refs = await resolveRefs(args.evidence_refs, env, budget, supplied, cfg);
   return { artifacts, supplied, refs };
 }
 
 /** Validate every reference item first (no filesystem access), then resolve them inside the operator directory. */
-async function resolveRefs(list, env, budget, supplied) {
+async function resolveRefs(list, env, budget, supplied, cfg) {
   if (list === undefined) return [];
   if (!Array.isArray(list)) throw new ToolError('SCHEMA_VIOLATION', 'evidence_refs must be an array');
+  if (list.length > 0 && !cfg.refsEnabled) {
+    throw new ToolError('EVIDENCE_REFS_DISABLED',
+      'evidence references are disabled on this server (operator flag DV_X402_EVIDENCE_REFS_ENABLED is off; default off)');
+  }
   if (list.length > REF_LIMITS.maxRefs) throw new ToolError('INPUT_COUNT', `at most ${REF_LIMITS.maxRefs} evidence_refs are allowed`);
   list.forEach((r, i) => {
     const where = `evidence_refs[${i}]`;
@@ -250,6 +262,13 @@ async function resolveRefs(list, env, budget, supplied) {
     }
   });
   if (list.length === 0) return [];
+  // Fail closed (D59): the capability is only usable when the operator has also configured bearer authentication.
+  let tokenOk = false;
+  try { tokenOk = loadTokenDigest(env) !== null; } catch { tokenOk = false; }
+  if (!tokenOk) {
+    throw new ToolError('AUTH_NOT_CONFIGURED',
+      'evidence references require operator-configured bearer authentication (DV_MCP_AUTH_TOKEN_FILE missing or invalid)');
+  }
   let dir;
   try { dir = await resolveEvidenceDir(env); } catch (e) {
     if (e instanceof RefError) throw new ToolError(e.code, e.message);
@@ -259,7 +278,7 @@ async function resolveRefs(list, env, budget, supplied) {
   for (let i = 0; i < list.length; i++) {
     const r = list[i];
     let got;
-    try { got = await resolveRef(dir, r.sha256, budget, LIMITS.maxTotalBytes); } catch (e) {
+    try { got = await resolveRef(dir, r.sha256, budget, budget.max, cfg.refMaxFileBytes); } catch (e) {
       if (e instanceof RefError) throw new ToolError(e.code, `evidence_refs[${i}]: ${e.message}`);
       throw e;
     }
@@ -295,12 +314,14 @@ function runDriver(python, libPath, payload, timeoutMs) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(python, ['-I', DRIVER, libPath], {
+      // -B (D59): never write __pycache__ into the configured library directory.
+      child = spawn(python, ['-I', '-B', DRIVER, libPath], {
         shell: false,
         cwd: '/',
         env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
+        detached: true, // D59 review N7: own process group, so a kill reaches any grandchild too
       });
     } catch {
       resolve({ kind: 'spawn_error' });
@@ -312,7 +333,14 @@ function runDriver(python, libPath, payload, timeoutMs) {
     let settled = false;
     let reason = null;
     const finish = (r) => { if (!settled) { settled = true; clearTimeout(timer); resolve(r); } };
-    const kill = (why) => { if (!reason) reason = why; try { child.kill('SIGKILL'); } catch {} };
+    const kill = (why) => {
+      if (!reason) reason = why;
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
+      // D59 delta review N-D: settle now and drop the pipes, so even a descendant that left the process group (setsid) and
+      // holds stdout cannot keep this call or its concurrency slot.
+      try { child.stdout.destroy(); child.stderr.destroy(); child.stdin.destroy(); } catch {}
+      finish({ kind: reason });
+    };
     const timer = setTimeout(() => kill('timeout'), timeoutMs);
 
     child.stdout.on('data', (d) => {
@@ -325,6 +353,14 @@ function runDriver(python, libPath, payload, timeoutMs) {
       if (errLen > LIMITS.maxStderrBytes) kill('stderr_limit');
     });
     child.on('error', () => finish({ kind: 'spawn_error' }));
+    // After a kill, settle on 'exit' (the slot is released even if a descendant still holds the pipes) and drop the pipes.
+    child.on('exit', () => {
+      if (reason) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+        child.stdout.destroy(); child.stderr.destroy(); child.stdin.destroy();
+        finish({ kind: reason });
+      }
+    });
     child.on('close', (code, signal) => {
       if (reason) finish({ kind: reason });
       else finish({ kind: 'exit', code, signal, stdout: Buffer.concat(out) });
@@ -337,7 +373,7 @@ function runDriver(python, libPath, payload, timeoutMs) {
 /**
  * MCP handler. `opts` is reachable only from in-process callers (tests), never from MCP arguments:
  *   opts.env       environment to read configuration from (default process.env)
- *   opts.timeoutMs subprocess timeout override
+ *   opts.timeoutMs subprocess timeout override (tests only; the operator setting is DV_X402_APPRAISAL_TIMEOUT_MS)
  */
 let inFlight = 0;
 
@@ -358,11 +394,16 @@ export async function handleAppraiseX402Evidence(args, opts = {}) {
 
 async function appraise(args, opts) {
   const env = opts.env || process.env;
-  const timeoutMs = Number.isInteger(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : LIMITS.timeoutMs;
+  let cfg;
+  try { cfg = resolveX402Limits(env); } catch (e) {
+    if (e instanceof ConfigError) return err('CONFIG_INVALID', e.message);
+    return err('CONFIG_INVALID', 'invalid appraisal configuration');
+  }
+  const timeoutMs = Number.isInteger(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : cfg.timeoutMs;
   let request;
   let refs;
   try {
-    const built = await buildRequest(args, env);
+    const built = await buildRequest(args, env, cfg);
     refs = built.refs;
     const trust = loadOperatorTrust(env);
     request = { artifacts: built.artifacts, trust, supplied: built.supplied };
@@ -375,7 +416,10 @@ async function appraise(args, opts) {
   if (!libPath) return err('LIBRARY_NOT_CONFIGURED', 'appraisal library location not configured (DV_APPRAISAL_PYTHONPATH unset)');
   const python = env.DV_APPRAISAL_PYTHON || 'python3';
 
-  const r = await runDriver(python, libPath, Buffer.from(JSON.stringify(request), 'utf8'), timeoutMs);
+  let payload = Buffer.from(JSON.stringify(request), 'utf8');
+  request = null; // release decoded inputs (base64 strings) as soon as the payload exists
+  const r = await runDriver(python, libPath, payload, timeoutMs);
+  payload = null;
   if (r.kind === 'timeout') return err('APPRAISAL_TIMEOUT', `appraisal subprocess exceeded ${timeoutMs} ms and was killed`);
   if (r.kind === 'stdout_limit' || r.kind === 'stderr_limit') return err('APPRAISAL_OUTPUT_LIMIT', 'appraisal subprocess output exceeded the capture limit and was killed');
   if (r.kind === 'spawn_error') return err('INTERPRETER_UNAVAILABLE', 'appraisal interpreter could not be started');
