@@ -153,6 +153,16 @@ also raise the timeout (a dense 15.4 MiB synthetic bundle needed ~64 s). Measure
   `node scripts/prune-evidence-dir.mjs --dir <dir> --older-than-days 7` (dry run; add `--apply` to delete). The script
   only removes regular files named `<64 hex>.json` / `<64 hex>.json.gz` directly inside `<dir>` older than N days; it never
   follows symlinks (a symlinked `<dir>` is refused) and never recurses.
+* **JSON-RPC batch limit (owner-approved 2026-12-12, this server only):** a POST whose body is a JSON-RPC batch of more
+  than **100** messages is rejected with HTTP 400 and a JSON-RPC error (`id: null`), before any message is processed. The
+  limit comes from the pinned SDK (`@modelcontextprotocol/sdk` 1.32.2, `MAX_BATCH_SIZE = 100`, introduced in 1.30.1 as the
+  GHSA-f897-62hf-6gxq fix) and is not configurable. Batches of 1–100 behave as before; batching was removed from the MCP
+  protocol in revision 2025-06-18. The owner approved this limit for the separate appraisal MCP (planned exact-match route
+  `/appraisal-mcp`, own process and registry name) only. **It does not apply to, and must not be introduced on, the existing
+  hosted `https://defaultverifier.com/mcp`** (the separate `settlement-witness-mcp` server, SDK held at 1.26.0, which keeps
+  accepting a 101-message batch; its own availability bound is a larger, separate cap). Compatibility-gate evidence:
+  Morpheus `tools/mcp_compat/run_compat.sh dv` with `COMPAT_OWNER_APPROVED=appraisal-batch-cap-100` (PASS; without the
+  approval the same run BLOCKs on `batch-101`).
 * Tests: `npm run test:appraise-x402-refs` (D58 transport) and `npm run test:appraise-x402-d59` (auth, flag, bounds,
   authentic bundle by reference over MCP, prune).
 
