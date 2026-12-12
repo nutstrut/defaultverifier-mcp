@@ -114,6 +114,14 @@ app.use(express.json({ limit: '1mb' }));
 
 app.get('/healthz', (_req, res) => res.json({ ok: true, server: 'DefaultVerifier MCP', version: '0.1.0', phase: 'A' }));
 
+// Stateless server (a fresh transport per request, no sessions): there is no server-to-client SSE stream to
+// offer. MCP Streamable HTTP lets such a server answer GET with 405; without this, the SDK opens an SSE stream
+// that can never carry a message, and reverse proxies log it as an upstream read timeout (Stage 2 finding).
+// DELETE (session termination) is likewise meaningless without sessions. Runs after the bearer check.
+const methodNotAllowed = (_req, res) => res.set('Allow', 'POST').status(405).json({ error: 'method not allowed' });
+app.get(MCP_PATH, methodNotAllowed);
+app.delete(MCP_PATH, methodNotAllowed);
+
 app.all(MCP_PATH, async (req, res) => {
   console.log('MCP_REQ', req.body?.method, req.body?.params?.name);
 

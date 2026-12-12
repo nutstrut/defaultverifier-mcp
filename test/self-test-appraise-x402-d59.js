@@ -535,6 +535,28 @@ await test('HTTP auth: missing / wrong / malformed bearer -> 401 before body par
   } finally { await stopServer(s); }
 });
 
+await test('Stage 2: GET / DELETE /mcp -> 405 Allow: POST at once (no idle SSE stream); unauthenticated -> 401 first; SDK client unaffected', async () => {
+  const s = await startServer({ ...baseEnv() });
+  try {
+    assert.ok(s.child, JSON.stringify(s).slice(0, 300));
+    const auth = { authorization: `Bearer ${TOKEN}`, accept: 'text/event-stream' };
+    for (const method of ['GET', 'DELETE']) {
+      const t0 = Date.now();
+      const res = await fetch(s.url, { method, headers: auth, signal: AbortSignal.timeout(5000) });
+      assert.equal(res.status, 405, method);
+      assert.equal(res.headers.get('allow'), 'POST');
+      assert.deepEqual(await res.json(), { error: 'method not allowed' });
+      assert.ok(Date.now() - t0 < 5000, `${method} answered promptly`);
+      const un = await fetch(s.url, { method, headers: { accept: 'text/event-stream' } });
+      assert.equal(un.status, 401, `${method} unauthenticated`);
+    }
+    assert.equal((await post(s.url, { authorization: `Bearer ${TOKEN}` })).status, 200);
+    const c = await mcpClient(s.url, TOKEN);
+    assert.equal((await c.listTools()).tools.length, 5);
+    await c.close();
+  } finally { await stopServer(s); }
+});
+
 if (!authReady) {
   skip('AUTHENTIC 11.7 MB bundle by reference over authenticated MCP', !LIB_OK ? 'library unavailable' : 'authentic data absent');
 } else {
