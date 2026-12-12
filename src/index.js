@@ -11,8 +11,10 @@
  *
  * Authentication (D59): if DV_MCP_AUTH_TOKEN_FILE is set, every request to MCP_PATH must carry
  * `Authorization: Bearer <token>` (constant-time digest compare; checked BEFORE the body is parsed). Enabling the x402
- * evidence-reference capability (DV_X402_EVIDENCE_REFS_ENABLED=1) REQUIRES the token file: without a valid one the server
- * refuses to start (fail closed). Any invalid x402 limit configuration also refuses start. /healthz stays unauthenticated
+ * evidence-reference capability (DV_X402_EVIDENCE_REFS_ENABLED=1) REQUIRES the token file: without one, evidence-reference
+ * calls fail closed (AUTH_NOT_CONFIGURED). A configured but unusable token file refuses start (it guards every tool). An
+ * invalid x402 limit or flag disables only appraise_x402_evidence (CONFIG_INVALID); the legacy tools keep serving
+ * (Stage 2 compatibility gate). /healthz stays unauthenticated
  * (it returns only a static liveness document). The token is read once at startup; rotate by replacing the file and
  * restarting.
  *
@@ -182,5 +184,5 @@ app.listen(PORT, HOST, () => {
     + (CONFIG.limits
       ? `x402 evidence refs: ${CONFIG.limits.refsEnabled ? 'enabled' : 'disabled'}; ref cap ${CONFIG.limits.refMaxFileBytes} B, `
         + `call cap ${CONFIG.limits.maxCallBytes} B, timeout ${CONFIG.limits.timeoutMs} ms, concurrency ${CONFIG.limits.maxConcurrent}`
-      : 'x402 appraisal: DISABLED (CONFIG_INVALID)'));
+      : `x402 appraisal config: CONFIG_INVALID (${CONFIG.x402Error}); appraisal calls answer CONFIG_INVALID/AUTH_NOT_CONFIGURED`));
 });

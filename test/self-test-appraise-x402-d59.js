@@ -499,7 +499,7 @@ await test('compatibility gate: invalid x402 appraisal config disables ONLY appr
     const s = await startServer({ ...libEnv, DV_X402_TRUST_PATH: SYNTH_REGISTRY, DV_X402_EVIDENCE_DIR: EV, ...env });
     try {
       assert.ok(s.child, `server must start for ${Object.keys(env).join(',')}: ${JSON.stringify(s).slice(0, 200)}`);
-      assert.match(s.stdout(), /x402 appraisal: DISABLED \(CONFIG_INVALID\)/);
+      assert.match(s.stdout(), /x402 appraisal config: CONFIG_INVALID \(DV_X402_[A-Z_]+ .*\); appraisal calls answer/);
       assertSanitized(s.stdout());
       const c = await mcpClient(s.url, token || undefined);
       const { tools } = await c.listTools();

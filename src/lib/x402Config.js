@@ -3,8 +3,8 @@
  * token that guards it (D59; DEVELOPMENT ONLY).
  *
  * Every knob has a conservative default and a HARD upper bound enforced here; a value that is not a plain decimal integer,
- * is below the minimum or above the hard bound is a configuration error. src/index.js refuses to start on any configuration
- * error; the tool handler re-validates per call (in-process callers may pass their own env) and refuses with CONFIG_INVALID.
+ * is below the minimum or above the hard bound is a configuration error. src/index.js refuses to start only when a configured
+ * token file is unusable; any other configuration error disables only the appraisal tool, which re-validates per call (in-process callers may pass their own env) and refuses with CONFIG_INVALID.
  * Error messages name the environment variable only — never its value or a filesystem path.
  *
  *   DV_X402_EVIDENCE_REFS_ENABLED       "1" | "true" enables evidence_refs; anything else / unset = OFF (default OFF)
@@ -132,7 +132,8 @@ export function loadTokenDigest(env) {
 
 /**
  * Full server-side configuration (used by src/index.js at startup). Fail closed: enabling evidence references without a
- * valid token file is a configuration error, so the server refuses to start in that mode.
+ * valid token file is a configuration error. src/index.js treats it as appraisal-only (refs calls answer AUTH_NOT_CONFIGURED;
+ * the legacy tools keep serving); only an unusable configured token file (loadTokenDigest) refuses start.
  */
 export function resolveServerConfig(env) {
   const limits = resolveX402Limits(env);
