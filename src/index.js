@@ -1,11 +1,13 @@
 /**
  * DefaultVerifier MCP Server — Phase A
  *
- * Streamable HTTP MCP server exposing four tools:
+ * Streamable HTTP MCP server exposing five tools:
  *   - verify_receipt: local-first SAR v0.1 receipt verification (offline)
  *   - get_verification_log: read /var/www/html/verified.json locally
  *   - verify_portable_sar_receipt: Portable SAR v0.1 verification (offline, caller-supplied key policy)
  *   - verify_receipt_v02: v0.2-candidate receipt verification (offline, pinned trust snapshot)
+ *   - appraise_x402_evidence: x402 evidence APPRAISAL only (development only; presenter-origin inputs,
+ *     operator-configured tool_default trust; no acceptance decision)
  *
  * Dev port: 127.0.0.1:3013
  * Does not touch production nginx/pm2/settlement-witness-mcp.
@@ -23,17 +25,22 @@ import {
   handleVerifyPortableSarReceipt,
 } from './tools/verifyPortableReceipt.js';
 import { TOOL_DEFINITION as verifyReceiptV02Def, handleVerifyReceiptV02 } from './tools/verifyReceiptV02.js';
+import {
+  TOOL_DEFINITION as appraiseX402EvidenceDef,
+  handleAppraiseX402Evidence,
+} from './tools/appraiseX402Evidence.js';
 
 const PORT = Number(process.env.PORT || 3013);
 const HOST = process.env.HOST || '127.0.0.1';
 const MCP_PATH = process.env.MCP_PATH || '/mcp';
 
-const TOOLS = [verifyReceiptDef, logDef, verifyPortableReceiptDef, verifyReceiptV02Def];
+const TOOLS = [verifyReceiptDef, logDef, verifyPortableReceiptDef, verifyReceiptV02Def, appraiseX402EvidenceDef];
 const HANDLERS = {
   verify_receipt: handleVerifyReceipt,
   get_verification_log: handleGetVerificationLog,
   verify_portable_sar_receipt: handleVerifyPortableSarReceipt,
   verify_receipt_v02: handleVerifyReceiptV02,
+  appraise_x402_evidence: (args) => handleAppraiseX402Evidence(args),
 };
 
 function buildServer() {

@@ -1,0 +1,312 @@
+/**
+ * appraise_x402_evidence — MCP tool (DEVELOPMENT ONLY): appraisal of x402 exact/EVM/EIP-3009 evidence with the
+ * internal Python library `ds_evidence_appraisal` (profile ds.x402.exact-evm-eip3009.v0.1-candidate).
+ *
+ * Additive: the four existing tools and their files are untouched; this file shares no code with them.
+ *
+ * Roles:
+ *   - The MCP caller is the PRESENTER. Every tool argument (artifacts, payment requirements, chain receipts,
+ *     inclusion evidence) is constructed as presenter-origin input.
+ *   - Trust is NEVER a tool argument. The single trust input (an EVM asset registry) is read at call time from the
+ *     operator-configured file DV_X402_TRUST_PATH and passed to the library as `tool_default` trust. Unset or
+ *     unreadable -> structured error; there is no bundled default.
+ *   - Appraise only. The library's `accept` is never called and no acceptance field is produced.
+ *
+ * Execution: `<DV_APPRAISAL_PYTHON|python3> -I src/lib/appraise_x402_driver.py <DV_APPRAISAL_PYTHONPATH>` with an
+ * explicit argv (no shell), a minimal environment, inputs on stdin as JSON (base64 bytes), a timeout with SIGKILL, and
+ * bounded stdout/stderr capture. stderr is never returned. The library's RFC 8785 result bytes are returned verbatim.
+ */
+
+import { readFileSync, statSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+const _here = dirname(fileURLToPath(import.meta.url));
+const DRIVER = join(_here, '..', 'lib', 'appraise_x402_driver.py');
+
+export const TOOL_NAME = 'appraise_x402_evidence';
+export const BANNER = 'Computed appraisal report — not a credential, not an acceptance decision, not proof of payment, '
+  + 'settlement finality or delivery. Trust: operator-configured tool_default.';
+
+export const LIMITS = Object.freeze({
+  maxItemBytes: 4 * 1024 * 1024,
+  maxTotalBytes: 16 * 1024 * 1024,
+  maxArtifacts: 8,
+  maxSuppliedPerKind: 8,
+  maxIdLength: 64,
+  maxTrustBytes: 4 * 1024 * 1024,
+  timeoutMs: 60_000,
+  maxStdoutBytes: 8 * 1024 * 1024,
+  maxStderrBytes: 64 * 1024,
+});
+
+const ID_RE = /^[a-z][a-z0-9_-]*$/;
+const B64_BODY_RE = /^[A-Za-z0-9+/]*={0,2}$/; // linear; length/padding checked separately
+
+function isStrictBase64(s) {
+  if (s.length % 4 !== 0 || !B64_BODY_RE.test(s)) return false;
+  // canonical form only (no non-zero pad bits): round-trip must reproduce the input
+  return Buffer.from(s, 'base64').toString('base64') === s;
+}
+const TRUST_ID = 'operator_tool_default_registry';
+const SUPPLIED_ARGS = [
+  ['payment_requirements', 'payment_requirements'],
+  ['chain_receipts', 'chain_receipt'],
+  ['inclusion_evidence', 'inclusion_evidence'],
+];
+const FORBIDDEN_KEYS = new Set(['accept', 'accepted', 'acceptance', 'valid', 'pass']);
+
+const itemSchema = (idKey) => ({
+  type: 'object',
+  properties: {
+    [idKey]: { type: 'string', pattern: '^[a-z][a-z0-9_-]*$', maxLength: LIMITS.maxIdLength },
+    json: { type: 'string', description: 'The bytes as JSON text; encoded as UTF-8 exactly as given (no re-serialization).' },
+    base64: { type: 'string', description: 'The exact bytes, standard base64 with padding.' },
+  },
+  required: [idKey],
+  oneOf: [{ required: ['json'] }, { required: ['base64'] }],
+  additionalProperties: false,
+});
+
+export const TOOL_DEFINITION = {
+  name: TOOL_NAME,
+  description: [
+    'DEVELOPMENT ONLY. APPRAISAL ONLY: computes an appraisal report for x402 exact-scheme EVM (EIP-3009) evidence',
+    '(profile ds.x402.exact-evm-eip3009.v0.1-candidate) using the internal ds_evidence_appraisal library, offline.',
+    'Every argument is PRESENTER-ORIGIN input (the caller is the presenter); none is trusted because it was supplied.',
+    'Trust is not an argument: the asset registry is operator-configured (tool_default) and is reported as such.',
+    'Returns the library result verbatim (RFC 8785) with per-claim statuses (ESTABLISHED / NOT_ESTABLISHED / CONTRADICTED /',
+    'NOT_EVALUATED); it makes no acceptance decision and has no accept/valid/pass output.',
+    'It does NOT establish: that a payment occurred, settlement finality, chain canonicality, legal finality, resource',
+    'binding or delivery, payer or facilitator identity, authorization currency, absence of replay/reuse, or trust',
+    'authority/currency. It is not a credential and must not be relied on as one.',
+  ].join(' '),
+  inputSchema: {
+    type: 'object',
+    properties: {
+      artifacts: {
+        type: 'array', minItems: 1, maxItems: LIMITS.maxArtifacts, items: itemSchema('ref'),
+        description: 'Artifacts to appraise (presenter-origin): x402 payment payloads / headers, settle responses, or transactions.',
+      },
+      payment_requirements: {
+        type: 'array', maxItems: LIMITS.maxSuppliedPerKind, items: itemSchema('id'),
+        description: 'Presenter-supplied x402 payment requirements (presenter-origin; not the relying party\'s own).',
+      },
+      chain_receipts: {
+        type: 'array', maxItems: LIMITS.maxSuppliedPerKind, items: itemSchema('id'),
+        description: 'Presenter-supplied chain transaction receipts (presenter-origin; not independently fetched).',
+      },
+      inclusion_evidence: {
+        type: 'array', maxItems: LIMITS.maxSuppliedPerKind, items: itemSchema('id'),
+        description: 'Presenter-supplied inclusion evidence (ds.evm-inclusion-evidence/1-draft; presenter-origin).',
+      },
+    },
+    required: ['artifacts'],
+    additionalProperties: false,
+  },
+};
+
+class ToolError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+
+function err(code, message) {
+  return { tool: TOOL_NAME, error_code: code, message: scrub(message) };
+}
+
+/** Remove anything shaped like an absolute filesystem path from text that may reach the caller. */
+export function scrub(text) {
+  return String(text).replace(/(^|[^A-Za-z0-9_.~-])\/[^\s'"`),;]*/g, '$1<path>').slice(0, 1024);
+}
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
+}
+
+function decodeItem(item, idKey, where, budget) {
+  if (!isPlainObject(item)) throw new ToolError('SCHEMA_VIOLATION', `${where}: each item must be an object`);
+  for (const k of Object.keys(item)) {
+    if (k !== idKey && k !== 'json' && k !== 'base64') {
+      throw new ToolError('SCHEMA_VIOLATION', `${where}: property not allowed: ${k.slice(0, 64)}`);
+    }
+  }
+  const id = item[idKey];
+  if (typeof id !== 'string' || id.length > LIMITS.maxIdLength || !ID_RE.test(id)) {
+    throw new ToolError('INPUT_ID_INVALID', `${where}: ${idKey} must match [a-z][a-z0-9_-]* (max ${LIMITS.maxIdLength} chars)`);
+  }
+  if (id === TRUST_ID) throw new ToolError('INPUT_ID_RESERVED', `${where}: ${idKey} is reserved`);
+  const hasJson = Object.prototype.hasOwnProperty.call(item, 'json');
+  const hasB64 = Object.prototype.hasOwnProperty.call(item, 'base64');
+  if (hasJson === hasB64) throw new ToolError('SCHEMA_VIOLATION', `${where}: exactly one of json or base64 is required`);
+  let bytes;
+  if (hasJson) {
+    if (typeof item.json !== 'string') throw new ToolError('SCHEMA_VIOLATION', `${where}: json must be a string of JSON text`);
+    if (item.json.length > LIMITS.maxItemBytes) throw new ToolError('INPUT_TOO_LARGE', `${where}: item exceeds ${LIMITS.maxItemBytes} bytes`);
+    bytes = Buffer.from(item.json, 'utf8');
+  } else {
+    if (typeof item.base64 !== 'string') {
+      throw new ToolError('SCHEMA_VIOLATION', `${where}: base64 must be standard padded base64`);
+    }
+    if (item.base64.length > Math.ceil(LIMITS.maxItemBytes / 3) * 4) {
+      throw new ToolError('INPUT_TOO_LARGE', `${where}: item exceeds ${LIMITS.maxItemBytes} bytes`);
+    }
+    if (!isStrictBase64(item.base64)) {
+      throw new ToolError('SCHEMA_VIOLATION', `${where}: base64 must be standard padded base64`);
+    }
+    bytes = Buffer.from(item.base64, 'base64');
+  }
+  if (bytes.length > LIMITS.maxItemBytes) throw new ToolError('INPUT_TOO_LARGE', `${where}: item exceeds ${LIMITS.maxItemBytes} bytes`);
+  budget.total += bytes.length;
+  if (budget.total > LIMITS.maxTotalBytes) throw new ToolError('INPUT_TOO_LARGE', `total input exceeds ${LIMITS.maxTotalBytes} bytes`);
+  return { id, b64: bytes.toString('base64') };
+}
+
+function buildRequest(args) {
+  if (!isPlainObject(args)) throw new ToolError('SCHEMA_VIOLATION', 'arguments must be an object');
+  const allowed = new Set(['artifacts', ...SUPPLIED_ARGS.map(([k]) => k)]);
+  for (const k of Object.keys(args)) {
+    if (!allowed.has(k)) {
+      throw new ToolError('SCHEMA_VIOLATION', `property not allowed: ${k.slice(0, 64)} (trust is operator-configured, never an argument)`);
+    }
+  }
+  const budget = { total: 0 };
+  if (!Array.isArray(args.artifacts) || args.artifacts.length < 1) {
+    throw new ToolError('SCHEMA_VIOLATION', 'artifacts must be a non-empty array');
+  }
+  if (args.artifacts.length > LIMITS.maxArtifacts) {
+    throw new ToolError('ARTIFACT_COUNT', `at most ${LIMITS.maxArtifacts} artifacts are allowed`);
+  }
+  const artifacts = args.artifacts.map((a, i) => {
+    const { id, b64 } = decodeItem(a, 'ref', `artifacts[${i}]`, budget);
+    return { ref: id, b64 };
+  });
+  const supplied = [];
+  for (const [argName, kind] of SUPPLIED_ARGS) {
+    const list = args[argName];
+    if (list === undefined) continue;
+    if (!Array.isArray(list)) throw new ToolError('SCHEMA_VIOLATION', `${argName} must be an array`);
+    if (list.length > LIMITS.maxSuppliedPerKind) {
+      throw new ToolError('INPUT_COUNT', `at most ${LIMITS.maxSuppliedPerKind} ${argName} items are allowed`);
+    }
+    list.forEach((s, i) => {
+      const { id, b64 } = decodeItem(s, 'id', `${argName}[${i}]`, budget);
+      supplied.push({ id, kind, b64 });
+    });
+  }
+  return { artifacts, supplied };
+}
+
+function loadOperatorTrust(env) {
+  const p = env.DV_X402_TRUST_PATH;
+  if (!p) throw new ToolError('TRUST_NOT_CONFIGURED', 'no operator trust configured (DV_X402_TRUST_PATH unset); no default trust exists');
+  let data;
+  try {
+    const st = statSync(p);
+    if (!st.isFile()) throw new Error('not a file');
+    if (st.size > LIMITS.maxTrustBytes) throw new Error('too large');
+    data = readFileSync(p);
+  } catch {
+    throw new ToolError('TRUST_UNAVAILABLE', 'operator trust file (DV_X402_TRUST_PATH) is unreadable, not a regular file, or too large');
+  }
+  return { id: TRUST_ID, b64: data.toString('base64') };
+}
+
+function hasForbiddenKey(v, depth = 0) {
+  if (depth > 64 || v === null || typeof v !== 'object') return false;
+  if (Array.isArray(v)) return v.some((x) => hasForbiddenKey(x, depth + 1));
+  return Object.keys(v).some((k) => FORBIDDEN_KEYS.has(k.toLowerCase()) || hasForbiddenKey(v[k], depth + 1));
+}
+
+function runDriver(python, libPath, payload, timeoutMs) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(python, ['-I', DRIVER, libPath], {
+        shell: false,
+        cwd: '/',
+        env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch {
+      resolve({ kind: 'spawn_error' });
+      return;
+    }
+    const out = [];
+    let outLen = 0;
+    let errLen = 0;
+    let settled = false;
+    let reason = null;
+    const finish = (r) => { if (!settled) { settled = true; clearTimeout(timer); resolve(r); } };
+    const kill = (why) => { if (!reason) reason = why; try { child.kill('SIGKILL'); } catch {} };
+    const timer = setTimeout(() => kill('timeout'), timeoutMs);
+
+    child.stdout.on('data', (d) => {
+      outLen += d.length;
+      if (outLen > LIMITS.maxStdoutBytes) { kill('stdout_limit'); return; }
+      out.push(d);
+    });
+    child.stderr.on('data', (d) => { // captured only to bound it; never returned
+      errLen += d.length;
+      if (errLen > LIMITS.maxStderrBytes) kill('stderr_limit');
+    });
+    child.on('error', () => finish({ kind: 'spawn_error' }));
+    child.on('close', (code, signal) => {
+      if (reason) finish({ kind: reason });
+      else finish({ kind: 'exit', code, signal, stdout: Buffer.concat(out) });
+    });
+    child.stdin.on('error', () => {}); // EPIPE if the child dies early; the close handler reports the outcome
+    child.stdin.end(payload);
+  });
+}
+
+/**
+ * MCP handler. `opts` is reachable only from in-process callers (tests), never from MCP arguments:
+ *   opts.env       environment to read configuration from (default process.env)
+ *   opts.timeoutMs subprocess timeout override
+ */
+export async function handleAppraiseX402Evidence(args, opts = {}) {
+  const env = opts.env || process.env;
+  const timeoutMs = Number.isInteger(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : LIMITS.timeoutMs;
+  let request;
+  try {
+    const { artifacts, supplied } = buildRequest(args);
+    const trust = loadOperatorTrust(env);
+    request = { artifacts, trust, supplied };
+  } catch (e) {
+    if (e instanceof ToolError) return err(e.code, e.message);
+    return err('TOOL_INTERNAL_ERROR', 'argument processing failed');
+  }
+
+  const libPath = env.DV_APPRAISAL_PYTHONPATH;
+  if (!libPath) return err('LIBRARY_NOT_CONFIGURED', 'appraisal library location not configured (DV_APPRAISAL_PYTHONPATH unset)');
+  const python = env.DV_APPRAISAL_PYTHON || 'python3';
+
+  const r = await runDriver(python, libPath, Buffer.from(JSON.stringify(request), 'utf8'), timeoutMs);
+  if (r.kind === 'timeout') return err('APPRAISAL_TIMEOUT', `appraisal subprocess exceeded ${timeoutMs} ms and was killed`);
+  if (r.kind === 'stdout_limit' || r.kind === 'stderr_limit') return err('APPRAISAL_OUTPUT_LIMIT', 'appraisal subprocess output exceeded the capture limit and was killed');
+  if (r.kind === 'spawn_error') return err('INTERPRETER_UNAVAILABLE', 'appraisal interpreter could not be started');
+
+  if (r.code === 0) {
+    const text = r.stdout.toString('utf8');
+    let report;
+    try { report = JSON.parse(text); } catch { return err('APPRAISAL_INTERNAL_ERROR', 'appraisal output was not JSON'); }
+    if (hasForbiddenKey(report)) return err('APPRAISAL_INTERNAL_ERROR', 'appraisal output carried an acceptance-shaped field; withheld');
+    return {
+      tool: TOOL_NAME,
+      banner: BANNER,
+      report_sha256: createHash('sha256').update(r.stdout).digest('hex'),
+      report_rfc8785: text,
+      report,
+    };
+  }
+  if (r.code === 2) {
+    try {
+      const u = JSON.parse(r.stdout.toString('utf8'));
+      if (u && typeof u.usage_error === 'string') return err(u.usage_error, u.message || u.usage_error);
+    } catch {}
+  }
+  return err('APPRAISAL_INTERNAL_ERROR', 'appraisal failed internally');
+}

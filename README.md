@@ -93,6 +93,31 @@ Return entries from DefaultVerifier's local verification log (`/var/www/html/ver
 - Preserves the file's disclaimer and non-endorsement language
 - Does not add endorsement language
 
+## Development tool: `appraise_x402_evidence` (D57, NOT DEPLOYED, NOT REGISTERED)
+
+Additive and appraisal-only; the four tools above are byte-unchanged. It computes a `ds-evidence-appraisal/1-draft` report for
+x402 `exact` / EVM / EIP-3009 evidence (profile `ds.x402.exact-evm-eip3009.v0.1-candidate` `2-draft`) with the internal,
+unpublished Python library `ds_evidence_appraisal` (Morpheus repo), run as a `python3 -I` subprocess.
+
+* **The MCP caller is the presenter.** Artifacts, payment requirements, chain receipts and inclusion evidence passed as
+  arguments are all `presenter` origin. Trust is never an argument: the asset registry (optionally with relying-party block
+  anchors, registry `2-draft`) is read from the operator-configured file `DV_X402_TRUST_PATH` and recorded as `tool_default`.
+* **No acceptance.** The x402 acceptance predicate (`accept_x402`) requires relying-party trust with a pinned digest and the
+  relying party's own requirements; an MCP presenter cannot supply those, so the tool never calls it and returns no
+  accept/valid/pass field. The banner states the report is not a credential, acceptance, proof of payment, finality or delivery.
+* **Configuration:** `DV_X402_TRUST_PATH` (required), `DV_APPRAISAL_PYTHONPATH` (required; the library `src` path),
+  `DV_APPRAISAL_PYTHON` (optional; point it at an isolated venv holding `rfc8785` and `cryptography` — `python3 -I` hides the
+  user site-packages).
+* **Limits:** 1–8 artifacts, ≤ 8 items per supplied kind, 4 MiB per item, 16 MiB total, 60 s timeout. **Over HTTP the shared
+  `express.json` body limit (1 MB, unchanged) is the real ceiling:** an authentic Base mainnet inclusion bundle (all receipts of
+  one block, 2–4 MB) does not fit, so anchored inclusion over MCP works only for small blocks. Raising the shared limit would
+  change behaviour for every tool and is a separate decision.
+* **Errors** are returned as `{error_code, message}` in a normal result (`isError` is not set; changing that touches the shared
+  handler).
+* Tests: `npm run test:appraise-x402` (needs the Morpheus library path; skips with a message when absent).
+* Gates: development only. Registration, publication, deployment and exposure (nginx) are not authorized; the library has no
+  licence grant (`LICENSE-STATUS.md`).
+
 ## Boundaries (what DefaultVerifier does NOT claim)
 
 - Does not prove payment finality
